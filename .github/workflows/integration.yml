@@ -123,6 +123,9 @@ jobs:
             --no-mariadb-socket
 
           bench --site eduedge-ci.localhost install-app erpnext
+          # Seed native tree roots first on this disposable install-only site.
+          # Education's install fixtures otherwise establish Student/Fee Component as leaf roots.
+          bench --site eduedge-ci.localhost execute frappe.desk.page.setup_wizard.setup_wizard.make_records --kwargs '{"records":[{"doctype":"Customer Group","customer_group_name":"All Customer Groups","is_group":1,"parent_customer_group":""},{"doctype":"Item Group","item_group_name":"All Item Groups","is_group":1,"parent_item_group":""}]}'
           bench --site eduedge-ci.localhost install-app education
           bench --site eduedge-ci.localhost install-app edgesuite_ui
           bench --site eduedge-ci.localhost install-app eduedge
