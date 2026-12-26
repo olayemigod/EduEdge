@@ -382,6 +382,15 @@ def get_active_branch_context(*, user: str | None = None) -> dict:
 	}
 
 
+def _shared_branch_selection(product, **kwargs):
+	providers = frappe.get_hooks("processedge_branch_selection_providers", default=[])
+	if not providers:
+		return lambda: None
+	if len(providers) != 1:
+		frappe.throw(_("Shared branch configuration is ambiguous."), frappe.PermissionError)
+	return frappe.get_attr(providers[0])(product, **kwargs)
+
+
 def switch_school_branch(
 	branch: str,
 	*,
@@ -392,6 +401,7 @@ def switch_school_branch(
 	resolved_user = user or frappe.session.user
 	_assert_user_scope(resolved_user)
 	profile = get_branch_access_profile(user=resolved_user)
+	shared_record = lambda: None
 
 	if branch == ALL_BRANCHES_KEY:
 		if not profile["can_view_all_branches"]:
@@ -413,11 +423,14 @@ def switch_school_branch(
 			if not institution_row:
 				frappe.throw(_("Select a permitted Institution for the All Branches view."), frappe.PermissionError)
 			selected_company = institution_row.get("company")
+			if resolved_user == frappe.session.user:
+				shared_record = _shared_branch_selection("eduedge", clear=True)
 			frappe.defaults.clear_default(USER_DEFAULT_KEY, parent=resolved_user)
 			frappe.defaults.set_user_default(USER_SCOPE_KEY, ACTIVE_SCOPE_INSTITUTION, user=resolved_user)
 			frappe.defaults.set_user_default(USER_INSTITUTION_KEY, selected_institution, user=resolved_user)
 			frappe.defaults.set_user_default(USER_COMPANY_KEY, selected_company, user=resolved_user)
 			frappe.defaults.set_user_default("company", selected_company, user=resolved_user)
+			shared_record()
 			return {
 				"name": ALL_BRANCHES_KEY,
 				"branch_name": _("All Branches — {0}").format(
@@ -437,11 +450,14 @@ def switch_school_branch(
 			selected_company = companies[0] if len(companies) == 1 else None
 		if not selected_company:
 			frappe.throw(_("Select the Company for the All Branches view."), frappe.ValidationError)
+		if resolved_user == frappe.session.user:
+			shared_record = _shared_branch_selection("eduedge", clear=True)
 		frappe.defaults.clear_default(USER_DEFAULT_KEY, parent=resolved_user)
 		frappe.defaults.clear_default(USER_INSTITUTION_KEY, parent=resolved_user)
 		frappe.defaults.set_user_default(USER_SCOPE_KEY, ACTIVE_SCOPE_COMPANY, user=resolved_user)
 		frappe.defaults.set_user_default(USER_COMPANY_KEY, selected_company, user=resolved_user)
 		frappe.defaults.set_user_default("company", selected_company, user=resolved_user)
+		shared_record()
 		return {
 			"name": ALL_BRANCHES_KEY,
 			"branch_name": _("All Branches"),
@@ -462,6 +478,8 @@ def switch_school_branch(
 		frappe.throw(_("Your branch access does not allow switching to another campus."), frappe.PermissionError)
 
 	selected = allowed[branch]
+	if resolved_user == frappe.session.user:
+		shared_record = _shared_branch_selection("eduedge", company=selected["company"], source_name=branch)
 	frappe.defaults.set_user_default(USER_DEFAULT_KEY, branch, user=resolved_user)
 	frappe.defaults.set_user_default(USER_SCOPE_KEY, ACTIVE_SCOPE_BRANCH, user=resolved_user)
 	frappe.defaults.set_user_default(USER_COMPANY_KEY, selected["company"], user=resolved_user)
@@ -470,16 +488,19 @@ def switch_school_branch(
 	else:
 		frappe.defaults.clear_default(USER_INSTITUTION_KEY, parent=resolved_user)
 	frappe.defaults.set_user_default("company", selected["company"], user=resolved_user)
+	shared_record()
 	return selected
 
 
 def clear_school_branch(*, user: str | None = None) -> None:
 	resolved_user = user or frappe.session.user
 	_assert_user_scope(resolved_user)
+	shared_record = _shared_branch_selection("eduedge", clear=True) if resolved_user == frappe.session.user else lambda: None
 	frappe.defaults.clear_default(USER_DEFAULT_KEY, parent=resolved_user)
 	frappe.defaults.clear_default(USER_SCOPE_KEY, parent=resolved_user)
 	frappe.defaults.clear_default(USER_COMPANY_KEY, parent=resolved_user)
 	frappe.defaults.clear_default(USER_INSTITUTION_KEY, parent=resolved_user)
+	shared_record()
 
 
 def invalidate_user_branch_context(user: str) -> None:
