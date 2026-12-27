@@ -187,6 +187,12 @@ export default {
 					branch = this.context.all_branches_key;
 				}
 				await frappe.call("eduedge.api.branch_context.switch_school_branch", { branch, company });
+				const shared = frappe.boot?.processedge_shared_branch_context;
+				if (shared?.enabled === true && shared.managed_products?.includes("eduedge")) {
+					// The native guarded switch records or clears the shared selection.
+					window.location.reload();
+					return;
+				}
 				await this.loadContext();
 			} catch (error) {
 				frappe.msgprint({ title: __("Unable to switch branch"), message: error?.message || __("The selected branch context could not be activated."), indicator: "red" });

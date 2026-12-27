@@ -17,6 +17,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
 
+    env:
+      EDGESUITE_SHA: 8457509539e587a7ebce0c33d661c8843c52d77c
+
     services:
       redis:
         image: redis:7-alpine
@@ -27,7 +30,7 @@ jobs:
           --health-timeout=5s
           --health-retries=10
       mariadb:
-        image: mariadb:11.4
+        image: mariadb:11.8
         env:
           MARIADB_ROOT_PASSWORD: root
         ports: ["3306:3306"]
@@ -50,13 +53,6 @@ jobs:
           node-version: "24"
           check-latest: true
 
-      - name: Verify EdgeSuite UI access token
-        shell: bash
-        env:
-          EDGESUITE_UI_TOKEN: ${{ secrets.EDGESUITE_UI_TOKEN }}
-        run: |
-          test -n "$EDGESUITE_UI_TOKEN"
-
       - name: Install bench prerequisites
         run: |
           sudo apt-get update
@@ -67,7 +63,7 @@ jobs:
       - name: Create clean Frappe v16 bench
         run: |
           bench init \
-            --frappe-branch version-16 \
+            --frappe-branch v16.68.0 \
             --python "$(command -v python)" \
             --skip-assets \
             --skip-redis-config-generation \
@@ -82,15 +78,17 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: olayemigod/processedge-edge-suite-ui
-          ref: 133bdd60f87eea9d834e9697c15847ebed393048
-          token: ${{ secrets.EDGESUITE_UI_TOKEN }}
+          ref: ${{ env.EDGESUITE_SHA }}
           path: edgesuite-ui-source
 
       - name: Fetch ERPNext, Education, EdgeSuite UI, and EduEdge
         working-directory: frappe-bench
         run: |
-          bench get-app --branch version-16 --skip-assets https://github.com/frappe/erpnext.git
+          bench get-app --branch v16.64.0 --skip-assets https://github.com/frappe/erpnext.git
           bench get-app --branch version-16 --skip-assets https://github.com/frappe/education.git
+          git -C apps/education fetch --no-tags --depth=1 upstream 80eb86fc5228f1e86b4365a7c19d474e82333307
+          git -C apps/education checkout 80eb86fc5228f1e86b4365a7c19d474e82333307
+          bench setup requirements --python education
           bench get-app --skip-assets "$GITHUB_WORKSPACE/edgesuite-ui-source"
           bench get-app --skip-assets "$GITHUB_WORKSPACE"
 
@@ -103,6 +101,9 @@ jobs:
             --admin-password admin \
             --no-mariadb-socket
           bench --site eduedge-ci.localhost install-app erpnext
+          # Seed native tree roots first on this disposable install-only site.
+          # Education's install fixtures otherwise establish Student/Fee Component as leaf roots.
+          bench --site eduedge-ci.localhost execute frappe.desk.page.setup_wizard.setup_wizard.make_records --kwargs '{"records":[{"doctype":"Customer Group","customer_group_name":"All Customer Groups","is_group":1,"parent_customer_group":""},{"doctype":"Item Group","item_group_name":"All Item Groups","is_group":1,"parent_item_group":""}]}'
           bench --site eduedge-ci.localhost install-app education
           bench --site eduedge-ci.localhost install-app edgesuite_ui
           bench --site eduedge-ci.localhost install-app eduedge
@@ -111,7 +112,7 @@ jobs:
       - name: Build, migrate twice, and verify shared runtime
         working-directory: frappe-bench
         run: |
-          test "$(git -C apps/edgesuite_ui rev-parse HEAD)" = "133bdd60f87eea9d834e9697c15847ebed393048"
+          test "$(git -C apps/edgesuite_ui rev-parse HEAD)" = "$EDGESUITE_SHA"
           grep -Eq '^__version__ = "1\.1\.0"$' apps/edgesuite_ui/edgesuite_ui/__init__.py
           bench build --app edgesuite_ui
           bench build --app education
