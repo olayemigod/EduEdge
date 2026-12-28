@@ -8,6 +8,11 @@ from frappe.model.document import Document
 from frappe.utils import validate_email_address
 
 from eduedge.education.custom_fields import BRANCH_FIELD
+from eduedge.services.native_branch_provisioning import (
+	provision_new_school_branch,
+	provisioning_enabled,
+	school_branch_is_bound,
+)
 
 COST_CENTER_FIELDS = (
 	"cost_center",
@@ -62,11 +67,35 @@ class EduEdgeSchoolBranch(Document):
 	def validate(self) -> None:
 		self._validate_company()
 		self._validate_company_change()
+		self._validate_native_branch_identity()
 		self._validate_institution()
 		self._validate_contact_details()
 		self._validate_cost_centers()
 		self._validate_accounts()
 		self._validate_warehouse()
+
+	def after_insert(self) -> None:
+		provision_new_school_branch(self)
+
+	def _validate_native_branch_identity(self) -> None:
+		if self.is_new():
+			if self.native_branch and not provisioning_enabled():
+				frappe.throw(_("Shared branch setup is not enabled."), frappe.ValidationError)
+			return
+		previous = self.get_doc_before_save()
+		if previous and (
+			(previous.native_branch or "") != (self.native_branch or "")
+			or (
+				(previous.native_branch or school_branch_is_bound(self.name))
+				and (previous.company != self.company or previous.institution != self.institution)
+			)
+		):
+			frappe.throw(
+				_(
+					"The linked Branch, Company and Institution cannot be reassigned here. Use branch reconciliation."
+				),
+				frappe.ValidationError,
+			)
 
 	def on_update(self) -> None:
 		for fieldname in ("is_default", "is_main_branch"):
@@ -96,7 +125,9 @@ class EduEdgeSchoolBranch(Document):
 		if not institution or not institution.enabled:
 			frappe.throw(_("Select an enabled Institution."), frappe.ValidationError)
 		if self.company and self.company != institution.company:
-			frappe.throw(_("School Branch and Institution must belong to the same Company."), frappe.ValidationError)
+			frappe.throw(
+				_("School Branch and Institution must belong to the same Company."), frappe.ValidationError
+			)
 		self.company = institution.company
 		self.institution_type = institution.institution_type
 
@@ -115,7 +146,9 @@ class EduEdgeSchoolBranch(Document):
 
 	def _validate_institution(self) -> None:
 		if not self.institution:
-			frappe.throw(_("Institution is required for every EduEdge School Branch."), frappe.ValidationError)
+			frappe.throw(
+				_("Institution is required for every EduEdge School Branch."), frappe.ValidationError
+			)
 		institution = frappe.db.get_value(
 			"EduEdge Institution",
 			self.institution,
@@ -125,9 +158,13 @@ class EduEdgeSchoolBranch(Document):
 		if not institution or not institution.enabled:
 			frappe.throw(_("Select an enabled Institution."), frappe.ValidationError)
 		if institution.company != self.company:
-			frappe.throw(_("School Branch and Institution must belong to the same Company."), frappe.ValidationError)
+			frappe.throw(
+				_("School Branch and Institution must belong to the same Company."), frappe.ValidationError
+			)
 		if institution.institution_type != self.institution_type:
-			frappe.throw(_("Institution Type must be inherited from the selected Institution."), frappe.ValidationError)
+			frappe.throw(
+				_("Institution Type must be inherited from the selected Institution."), frappe.ValidationError
+			)
 
 	def _has_linked_records(self) -> bool:
 		for doctype, fieldname in LINKED_BRANCH_DOCTYPES:
@@ -158,9 +195,13 @@ class EduEdgeSchoolBranch(Document):
 				as_dict=True,
 			)
 			if not row or row.company != self.company:
-				frappe.throw(_("{0} must belong to Company {1}.").format(self.meta.get_label(fieldname), self.company))
+				frappe.throw(
+					_("{0} must belong to Company {1}.").format(self.meta.get_label(fieldname), self.company)
+				)
 			if row.is_group or row.disabled:
-				frappe.throw(_("{0} must be an enabled ledger Cost Center.").format(self.meta.get_label(fieldname)))
+				frappe.throw(
+					_("{0} must be an enabled ledger Cost Center.").format(self.meta.get_label(fieldname))
+				)
 
 	def _validate_accounts(self) -> None:
 		for fieldname, rule in ACCOUNT_RULES.items():

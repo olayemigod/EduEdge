@@ -27,6 +27,10 @@ const EDGEDGE_BRANCH_ACCOUNT_QUERIES = {
 
 frappe.ui.form.on("EduEdge School Branch", {
 	setup(frm) {
+		frm.set_query("native_branch", () => ({
+			query: "eduedge.services.native_branch_provisioning.reusable_branch_query",
+			filters: { company: frm.doc.company || "" },
+		}));
 		frm.set_query("institution", () => ({
 			filters: { company: frm.doc.company || undefined, enabled: 1 },
 		}));
@@ -65,6 +69,7 @@ frappe.ui.form.on("EduEdge School Branch", {
 	},
 
 	company(frm) {
+		if (frm.is_new() && frm.doc.native_branch) frm.set_value("native_branch", null);
 		if (frm.doc.institution) frm.set_value("institution", null);
 		const dependentFields = [
 			...EDGEDGE_BRANCH_COST_CENTERS,
