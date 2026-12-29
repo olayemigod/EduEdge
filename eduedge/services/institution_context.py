@@ -24,6 +24,7 @@ def get_effective_institution_context(
 	branch: str | None = None,
 	document: Any | None = None,
 	user: str | None = None,
+	use_active_branch: bool = True,
 ) -> dict:
 	"""Resolve Branch → Institution → Company terminology without renaming Frappe metadata."""
 	document_branch = _get_document_value(document, DOCUMENT_BRANCH_FIELDS)
@@ -32,7 +33,7 @@ def get_effective_institution_context(
 	branch_source = "document_branch" if document_branch else "branch"
 	branch_row = _get_branch_row(resolved_branch) if resolved_branch else None
 
-	if not branch_row and not resolved_branch:
+	if use_active_branch and not branch_row and not resolved_branch:
 		current_branch = get_current_school_branch(user=user)
 		if current_branch and current_branch.get("name"):
 			branch_row = _get_branch_row(current_branch.get("name")) or frappe._dict(current_branch)

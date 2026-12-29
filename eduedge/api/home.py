@@ -54,27 +54,75 @@ def _count_for_branches(
 	return _permission_aware_count(doctype, filters)
 
 
+def _shared_home_directory():
+	providers = frappe.get_hooks("processedge_branch_reporting_providers", default=[])
+	if not providers:
+		return None
+	if len(providers) != 1:
+		frappe.throw(_("Shared branch configuration is ambiguous."), frappe.PermissionError)
+	return frappe.get_attr(providers[0])("eduedge", user=frappe.session.user)
+
+
+def _resolve_home_scope(context, directory, reporting_scope="", reporting_target=""):
+	"""Resolve one explicit read scope without changing campus or user defaults."""
+	allowed = context["allowed_branches"]
+	if directory is not None:
+		mapped = {row["source_name"] for row in directory.get("choices") or []}
+		allowed = [row for row in allowed if row["name"] in mapped]
+		active_source = (directory.get("active") or {}).get("source_name")
+		working = next((row for row in allowed if row["name"] == active_source), None)
+	else:
+		working = context.get("current_branch")
+		if working and not working.get("name"):
+			working = None
+	options = []
+	if context.get("can_view_all_branches"):
+		for company in context.get("all_branch_companies") or []:
+			if any(row.get("company") == company for row in allowed):
+				options.append({"type": "company", "target": company, "label": _("All permitted branches · {0}").format(company)})
+		institutions = {row["name"]: row for row in context.get("allowed_institutions") or []}
+		for name in context.get("all_branch_institutions") or []:
+			if name in institutions and any(row.get("institution") == name for row in allowed):
+				options.append({"type": "institution", "target": name, "label": _("All permitted campuses · {0}").format(institutions[name].get("institution_name") or name)})
+	if reporting_scope or reporting_target:
+		if not any(row["type"] == reporting_scope and row["target"] == reporting_target for row in options):
+			frappe.throw(_("You do not have access to the selected reporting scope."), frappe.PermissionError)
+		if reporting_scope == "institution":
+			institution = reporting_target
+			company = institutions[institution].get("company")
+		else:
+			institution = None
+			company = reporting_target
+		rows = [row for row in allowed if row.get("company") == company and (not institution or row.get("institution") == institution)]
+		return allowed, working, None, company, institution, rows, options, True
+	if directory is None and context.get("active_scope") == "all" and context.get("can_view_all_branches"):
+		company = context.get("active_company")
+		institution = context.get("active_institution") if context.get("active_access_scope") == "institution_all" else None
+		# An institution view must never fall back to all branches in its Company.
+		kind = "institution" if context.get("active_access_scope") == "institution_all" else "company"
+		target = institution if kind == "institution" else company
+		if any(row["type"] == kind and row["target"] == target for row in options):
+			rows = [row for row in allowed if row.get("company") == company and (not institution or row.get("institution") == institution)]
+			return allowed, working, context.get("current_branch"), company, institution, rows, options, True
+	return allowed, working, working, (working or {}).get("company"), (working or {}).get("institution"), [working] if working else [], options, False
+
+
 @frappe.whitelist()
-def get_home_context() -> dict:
+def get_home_context(reporting_scope="", reporting_target="") -> dict:
 	"""Return permission-safe context for the EdgeSuite UI EduEdge home page."""
 	_require_login()
 
 	branch_context = get_active_branch_context()
-	allowed_branches = branch_context["allowed_branches"]
-	current_branch = branch_context.get("current_branch")
-	active_company = branch_context.get("active_company")
-	if branch_context["active_scope"] == "all":
-		branch_names = [
-			row["name"]
-			for row in allowed_branches
-			if not active_company or row.get("company") == active_company
-		]
-	else:
-		branch_names = [current_branch["name"]] if current_branch and current_branch.get("name") else []
-
+	directory = _shared_home_directory()
+	allowed_branches, working_branch, current_branch, active_company, active_institution, scoped_branches, report_options, consolidated = _resolve_home_scope(
+		branch_context, directory, reporting_scope, reporting_target
+	)
+	branch_names = [row["name"] for row in scoped_branches]
 	institution_context = get_effective_institution_context(
 		company=active_company,
+		institution=active_institution,
 		branch=(current_branch or {}).get("name"),
+		use_active_branch=directory is None and not consolidated,
 	)
 	readiness = get_setup_readiness()
 	full_name = frappe.db.get_value("User", frappe.session.user, "full_name") or frappe.session.user
@@ -101,9 +149,15 @@ def get_home_context() -> dict:
 		},
 		"current_branch": current_branch,
 		"allowed_branches": allowed_branches,
-		"active_scope": branch_context["active_scope"],
+		"active_scope": "all" if consolidated else "branch",
+		"working_branch": working_branch,
+		"report_options": report_options,
+		"reporting_scope": reporting_scope,
+		"reporting_target": reporting_target,
+		"managed_working_branch": directory is not None,
+		"no_branch_access": not bool(allowed_branches),
 		"active_company": active_company,
-		"active_label": branch_context["active_label"],
+		"active_label": (working_branch or {}).get("branch_name") or _("Select Branch"),
 		"institution_context": institution_context,
 		"all_branches_key": branch_context["all_branches_key"],
 		"all_branch_options": all_branch_options,
@@ -111,11 +165,7 @@ def get_home_context() -> dict:
 		"can_view_all_branches": branch_context["can_view_all_branches"],
 		"branch_access_enforced": branch_context["enforcement_enabled"],
 		"can_manage_branch_access": bool({"System Manager", "EduEdge Super Administrator", "EduEdge Administrator"}.intersection(frappe.get_roles(frappe.session.user))),
-		"requires_branch_selection": bool(
-			branch_context["active_scope"] == "branch"
-			and allowed_branches
-			and not (current_branch or {}).get("name")
-		),
+		"requires_branch_selection": not consolidated and not bool(working_branch),
 		"readiness": {
 			"ready": bool(readiness.get("ready")),
 			"blocker_count": len(readiness.get("blockers") or []),

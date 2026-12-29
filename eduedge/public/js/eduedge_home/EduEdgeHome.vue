@@ -2,8 +2,8 @@
 	<EdgeAppShell
 		product="eduedge"
 		title="EduEdge"
-		:tenant-name="context.institution_context?.institution_name || context.tenant_name || ''"
-		:branch-name="context.institution_context?.branch_name || context.active_label || ''"
+		:tenant-name="context.working_branch?.institution_name || context.working_branch?.company || (reportingView ? 'EduEdge' : context.tenant_name) || ''"
+		:branch-name="context.working_branch?.branch_name || context.active_label || ''"
 		:user-name="context.user?.full_name || ''"
 		:menu-items="menuItems"
 		active-route="/app/eduedge-home"
@@ -15,13 +15,13 @@
 					eyebrow="Education Management"
 					title="Academic Operations"
 					subtitle="Admissions, students, teaching groups, assessments, results, and active institution context in one place."
-					action-label="Open Academic Operations"
-					@action="openRoute('/app/eduedge-academic-operations')"
+					:action-label="context.requires_branch_selection || reportingView ? '' : 'Open Academic Operations'"
+					@action="!context.requires_branch_selection && !reportingView && openRoute('/app/eduedge-academic-operations')"
 				/>
 			</template>
 
 			<EdgeLoadingState v-if="loading" message="Loading EduEdge..." :skeleton="true" />
-			<EdgeErrorState v-else-if="error" title="EduEdge could not load" :message="error" action-label="Try again" @retry="loadContext" />
+			<EdgeErrorState v-else-if="error" title="EduEdge could not load" :message="error" action-label="Try again" @retry="retryContext" />
 			<template v-else>
 				<EdgeActionBar label="Working institution and branch">
 					<template #actions>
@@ -32,7 +32,7 @@
 							@change="switchBranch"
 						>
 							<option value="">Select branch or campus</option>
-							<option v-for="option in context.all_branch_options" :key="option.value" :value="option.value">{{ option.label }}</option>
+							<option v-for="option in context.managed_working_branch ? [] : context.all_branch_options" :key="option.value" :value="option.value">{{ option.label }}</option>
 							<option v-for="branch in context.allowed_branches" :key="branch.name" :value="branch.name">
 								{{ branch.branch_name }}{{ branch.branch_code ? ` · ${branch.branch_code}` : "" }}
 							</option>
@@ -40,6 +40,15 @@
 					</template>
 				</EdgeActionBar>
 
+				<EdgeActionBar v-if="context.managed_working_branch && context.report_options?.length" label="Reporting view">
+					<template #actions>
+						<select v-model="reportSelection" class="form-control input-sm eduedge-branch-select" :disabled="loading" @change="loadContext">
+							<option value="">Working campus</option>
+							<option v-for="option in context.report_options" :key="option.type + '::' + option.target" :value="option.type + '::' + option.target">{{ option.label }}</option>
+						</select>
+					</template>
+				</EdgeActionBar>
+				<section v-if="reportingView" class="eduedge-attention"><strong>Read-only consolidated view.</strong><span>Your working campus is unchanged.</span></section>
 				<section class="eduedge-active-pair" aria-label="Current EduEdge context">
 					<div>
 						<span>Institution</span>
@@ -54,8 +63,8 @@
 				</section>
 
 				<section v-if="context.requires_branch_selection" class="eduedge-attention">
-					<strong>Select a branch or campus to load operational figures.</strong>
-					<span>EduEdge keeps student, admission, schedule, assessment, and report-card activity inside the permitted branch context.</span>
+					<strong>{{ context.no_branch_access ? "No branch assigned" : "Select a branch or campus to load operational figures." }}</strong>
+					<span>{{ context.no_branch_access ? "Contact your administrator for permitted campus access." : "Use the working branch selector. Operational figures remain hidden until a campus is selected." }}</span>
 				</section>
 
 				<section class="eduedge-context-status">
@@ -76,7 +85,7 @@
 					</div>
 				</section>
 
-				<EdgeDashboardLayout min-column-width="12rem">
+				<EdgeDashboardLayout v-if="!context.requires_branch_selection" min-column-width="12rem">
 					<EdgeStatCard label="Students" :value="context.counts.students" :helper="scopeHelper" />
 					<EdgeStatCard label="Active Applicants" :value="context.counts.applicants" helper="Applied or approved" />
 					<EdgeStatCard :label="term('student_group', true, 'Classes')" :value="context.counts.student_groups" :helper="`Active ${term('student_group', true, 'student groups')}`" />
@@ -88,7 +97,7 @@
 					<EdgeStatCard :label="term('programme_offering', true, 'Programme Offerings')" :value="context.counts.program_offerings" helper="Enabled branch offerings" />
 				</EdgeDashboardLayout>
 
-				<section class="eduedge-home-grid">
+				<section v-if="!context.requires_branch_selection && !reportingView" class="eduedge-home-grid">
 					<article v-for="module in modules" :key="module.route" class="eduedge-module-card">
 						<div><p class="edge-eyebrow">{{ module.eyebrow }}</p><h2>{{ module.title }}</h2><p>{{ module.description }}</p></div>
 						<button type="button" class="edge-button edge-button--primary eduedge-home-action" @click="openRoute(module.route)">{{ module.action }}</button>
@@ -118,6 +127,8 @@ export default {
 			error: "",
 			switchingBranch: false,
 			selectedBranch: "",
+			reportSelection: "",
+			loadGeneration: 0,
 			context: {
 				user: {}, current_institution: {}, current_branch: null, institution_context: {}, allowed_branches: [], all_branch_options: [], requires_branch_selection: false,
 				active_scope: "branch", active_label: "", can_switch_branch: true, can_manage_branch_access: false,
@@ -129,11 +140,12 @@ export default {
 		};
 	},
 	computed: {
+		reportingView() { return this.context.active_scope === "all"; },
 		scopeHelper() {
 			return this.context.active_scope === "all" ? "Enabled students across authorised branches" : "Enabled students in this branch";
 		},
 		scopeDescription() {
-			if (this.context.active_scope === "all") return `Aggregating authorised branches for ${this.context.active_company || "the selected company"}.`;
+			if (this.context.active_scope === "all") return `Aggregating authorised branches for ${this.context.institution_context?.institution_name || this.context.active_company || "the selected reporting scope"}.`;
 			return this.context.branch_access_enforced
 				? "Branch access is enforced from active user assignments."
 				: "Branch access enforcement is not enabled yet; review assignments before activation.";
@@ -158,23 +170,36 @@ export default {
 		term(key, plural = false, fallback = "") {
 			return frappe.eduedge?.term?.(key, { plural, context: this.context.institution_context, fallback }) || fallback;
 		},
+		retryContext() {
+			this.reportSelection = "";
+			return this.loadContext();
+		},
 		async loadContext() {
+			const generation = ++this.loadGeneration;
 			this.loading = true;
 			this.error = "";
 			try {
-				const response = await frappe.call("eduedge.api.home.get_home_context");
+				const separator = this.reportSelection.indexOf("::");
+				const args = separator < 0 ? {} : {
+					reporting_scope: this.reportSelection.slice(0, separator),
+					reporting_target: this.reportSelection.slice(separator + 2),
+				};
+				const response = await frappe.call("eduedge.api.home.get_home_context", args);
+				if (generation !== this.loadGeneration) return;
 				this.context = response.message || this.context;
-				if (this.context.institution_context && frappe.eduedge?.applyInstitutionContext) {
+				if (!this.reportingView && !this.context.requires_branch_selection && this.context.institution_context && frappe.eduedge?.applyInstitutionContext) {
 					frappe.eduedge.applyInstitutionContext(this.context.institution_context);
 				}
-				if (this.context.active_scope === "all") {
+				if (this.context.managed_working_branch) {
+					this.selectedBranch = this.context.working_branch?.name || "";
+				} else if (this.context.active_scope === "all") {
 					this.selectedBranch = this.context.all_branch_options.find((option) => option.company === this.context.active_company)?.value || "";
 				} else {
 					this.selectedBranch = this.context.current_branch?.name || "";
 				}
 			} catch (error) {
-				this.error = error?.message || "EduEdge home context could not be loaded.";
-			} finally { this.loading = false; }
+				if (generation === this.loadGeneration) this.error = error?.message || "EduEdge home context could not be loaded.";
+			} finally { if (generation === this.loadGeneration) this.loading = false; }
 		},
 		async switchBranch() {
 			if (!this.selectedBranch) return;

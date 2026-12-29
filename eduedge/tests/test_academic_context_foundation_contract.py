@@ -124,3 +124,55 @@ class AcademicContextFoundationContractTest(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+class HomeReportingScopeTest(unittest.TestCase):
+	def setUp(self):
+		import ast
+		from types import SimpleNamespace
+
+		def deny(message, exc):
+			raise exc(message)
+
+		path = APP / "api/home.py"
+		node = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "_resolve_home_scope")
+		namespace = {"frappe": SimpleNamespace(throw=deny, PermissionError=PermissionError), "_": lambda value: value}
+		exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+		self.resolve = namespace["_resolve_home_scope"]
+		self.context = {
+			"allowed_branches": [
+				{"name": "Campus A", "company": "School", "institution": "Primary"},
+				{"name": "Campus B", "company": "School", "institution": "Secondary"},
+				{"name": "Campus C", "company": "School", "institution": "Primary"},
+			],
+			"allowed_institutions": [{"name": "Primary", "company": "School"}, {"name": "Secondary", "company": "School"}],
+			"all_branch_companies": ["School"], "all_branch_institutions": ["Primary", "Secondary"],
+			"can_view_all_branches": True, "current_branch": None, "active_scope": "branch",
+		}
+		self.directory = {"active": {"source_name": "Campus B"}, "choices": [{"source_name": "Campus A"}, {"source_name": "Campus B"}]}
+
+	def test_institution_report_restricts_exact_school_and_bound_branches(self):
+		result = self.resolve(self.context, self.directory, "institution", "Primary")
+		self.assertEqual(result[1]["name"], "Campus B")
+		self.assertEqual([row["name"] for row in result[5]], ["Campus A"])
+		self.assertTrue(result[7])
+		self.assertEqual(self.directory["active"]["source_name"], "Campus B")
+
+	def test_legacy_institution_all_does_not_expand_to_company(self):
+		self.context.update(active_scope="all", active_access_scope="institution_all", active_company="School", active_institution="Primary")
+		result = self.resolve(self.context, None)
+		self.assertEqual([row["name"] for row in result[5]], ["Campus A", "Campus C"])
+		with self.assertRaises(PermissionError):
+			self.resolve(self.context, self.directory, "institution", "Unknown")
+
+	def test_no_implicit_authority_from_multiple_campuses(self):
+		self.context["can_view_all_branches"] = False
+		with self.assertRaises(PermissionError):
+			self.resolve(self.context, self.directory, "company", "School")
+		self.directory["active"] = None
+		self.assertEqual(self.resolve(self.context, self.directory)[5], [])
+
+	def test_company_report_keeps_working_campus_and_excludes_unmapped(self):
+		result = self.resolve(self.context, self.directory, "company", "School")
+		self.assertEqual([row["name"] for row in result[5]], ["Campus A", "Campus B"])
+		self.assertEqual(result[1]["name"], "Campus B")
