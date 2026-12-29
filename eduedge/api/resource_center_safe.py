@@ -13,6 +13,7 @@ from eduedge.education.custom_fields import BRANCH_FIELD
 from eduedge.platform.access import require_eduedge_access
 from eduedge.services.branch_context import get_allowed_school_branches
 from eduedge.services.institution_context import get_effective_institution_context
+from eduedge.services.native_branch_provisioning import provisioning_enabled, reusable_options
 
 RESOURCE_FEATURES = {
 	"school_branches": "school_branch",
@@ -21,6 +22,10 @@ RESOURCE_FEATURES = {
 	"students": "student_management",
 	"programs": "academics",
 	"program_offerings": "academics",
+	"assessment_plans": "assessment",
+	"assessment_results": "assessment",
+	"result_profiles": "assessment",
+	"result_audit": "assessment",
 }
 
 RESOURCE_TITLE_TERMS = {
@@ -33,6 +38,10 @@ RESOURCE_SINGULAR_TITLES = {
 	"admissions": _("Admission"),
 	"applicants": _("Applicant"),
 	"students": _("Student"),
+	"assessment_plans": _("Assessment Plan"),
+	"assessment_results": _("Assessment Result"),
+	"result_profiles": _("Result Profile"),
+	"result_audit": _("Audit Entry"),
 }
 
 RESOURCE_SINGULAR_TERMS = {
@@ -69,8 +78,12 @@ def _ensure_school_branch_editor_contract() -> None:
 			len(fields) - 1,
 		)
 		company_field = fields[company_index]
-		company_field["clear_fields"] = sorted(set([*(company_field.get("clear_fields") or []), "institution"]))
-		company_field["refresh_fields"] = sorted(set([*(company_field.get("refresh_fields") or []), "institution"]))
+		company_field["clear_fields"] = sorted(
+			set([*(company_field.get("clear_fields") or []), "institution"])
+		)
+		company_field["refresh_fields"] = sorted(
+			set([*(company_field.get("refresh_fields") or []), "institution"])
+		)
 		fields.insert(
 			company_index + 1,
 			{
@@ -80,6 +93,24 @@ def _ensure_school_branch_editor_contract() -> None:
 				"options_doctype": "EduEdge Institution",
 				"required": True,
 				"description": _("Academic institution that owns this Branch or Campus."),
+			},
+		)
+	if not any(field.get("fieldname") == "native_branch" for field in fields):
+		company_field = next(field for field in fields if field.get("fieldname") == "company")
+		company_field["clear_fields"] = sorted(
+			set([*(company_field.get("clear_fields") or []), "native_branch"])
+		)
+		company_field["refresh_fields"] = sorted(
+			set([*(company_field.get("refresh_fields") or []), "native_branch"])
+		)
+		fields.insert(
+			next(index for index, field in enumerate(fields) if field.get("fieldname") == "institution") + 1,
+			{
+				"fieldname": "native_branch",
+				"label": _("ERPNext Branch"),
+				"type": "Link",
+				"options_doctype": "Branch",
+				"description": _("Select a company-linked Branch, or leave blank to create a new Branch."),
 			},
 		)
 	columns = config.setdefault("columns", [])
@@ -162,17 +193,23 @@ def _empty_page(resource: str, config: dict, page_length: int | str = 20) -> dic
 		"page_length": min(base.MAX_PAGE_LENGTH, max(5, int(page_length or 20))),
 		"has_more": False,
 		"advanced_note": config.get("advanced_note", ""),
+		"quick_create": config.get("quick_create", True),
+		"quick_edit": config.get("quick_edit", True),
+		"create_route": config.get("create_route", ""),
+		"create_label": config.get("create_label", ""),
 		"permissions": {
-			"can_create": bool(frappe.has_permission(doctype, "create")),
-			"can_write": bool(frappe.has_permission(doctype, "write")),
-			"can_delete": bool(frappe.has_permission(doctype, "delete")),
+			"can_create": bool(not config.get("read_only") and frappe.has_permission(doctype, "create")),
+			"can_write": bool(not config.get("read_only") and frappe.has_permission(doctype, "write")),
+			"can_delete": bool(not config.get("read_only") and frappe.has_permission(doctype, "delete")),
 		},
 	}
 	return _apply_terminology(result, resource, get_effective_institution_context())
 
 
 def _institution_options(*, company: str | None, txt: str = "") -> list[dict]:
-	if not frappe.db.exists("DocType", "EduEdge Institution") or not frappe.has_permission("EduEdge Institution", "read"):
+	if not frappe.db.exists("DocType", "EduEdge Institution") or not frappe.has_permission(
+		"EduEdge Institution", "read"
+	):
 		return []
 	filters: dict[str, Any] = {"enabled": 1}
 	if company:
@@ -180,7 +217,11 @@ def _institution_options(*, company: str | None, txt: str = "") -> list[dict]:
 	or_filters = None
 	if str(txt or "").strip():
 		needle = f"%{str(txt).strip()}%"
-		or_filters = [["name", "like", needle], ["institution_name", "like", needle], ["institution_code", "like", needle]]
+		or_filters = [
+			["name", "like", needle],
+			["institution_name", "like", needle],
+			["institution_code", "like", needle],
+		]
 	rows = frappe.get_list(
 		"EduEdge Institution",
 		filters=filters,
@@ -260,6 +301,12 @@ def get_resource_page(
 	result["full_form_route"] = config["full_form_route"]
 	result["title_field"] = config.get("title_field") or "name"
 	result["branch_field"] = config.get("branch_field") or ""
+	result["quick_create"] = config.get("quick_create", True)
+	result["quick_edit"] = config.get("quick_edit", True)
+	result["create_route"] = config.get("create_route", "")
+	result["create_label"] = config.get("create_label", "")
+	if config.get("read_only"):
+		result["permissions"] = {"can_create": False, "can_write": False, "can_delete": False}
 	result["filters"] = _smart_filters(config, allowed_branches)
 	return _apply_terminology(result, resource, _context_from_payload(parsed_filters))
 
@@ -271,7 +318,16 @@ def _resolve_today(values: dict[str, Any]) -> dict[str, Any]:
 def _enrich_school_branch_editor(result: dict) -> dict:
 	values = result.get("values") or {}
 	company = values.get("company")
+	if not provisioning_enabled() and not values.get("native_branch"):
+		result["fields"] = [f for f in result.get("fields") or [] if f.get("fieldname") != "native_branch"]
 	for field in result.get("fields") or []:
+		if field.get("fieldname") == "native_branch":
+			field["read_only"] = bool(result.get("name"))
+			field["options"] = (
+				[{"value": values["native_branch"], "label": values["native_branch"]}]
+				if result.get("name") and values.get("native_branch")
+				else reusable_options(company, "")
+			)
 		if field.get("fieldname") == "institution":
 			field["options"] = _institution_options(company=company, txt="")
 			field["required"] = True
@@ -302,9 +358,13 @@ def search_resource_options(
 	_ensure_resource_contracts()
 	resource_key = str(resource or "").strip()
 	parsed_values = base._parse_json(values)
-	academic_options = academic_resource_contract.search_options(base, resource_key, str(fieldname or "").strip(), txt, parsed_values)
+	academic_options = academic_resource_contract.search_options(
+		base, resource_key, str(fieldname or "").strip(), txt, parsed_values
+	)
 	if academic_options is not None:
 		return academic_options
+	if resource_key == SCHOOL_BRANCH_RESOURCE and str(fieldname or "").strip() == "native_branch":
+		return reusable_options(parsed_values.get("company"), txt)
 	if resource_key == SCHOOL_BRANCH_RESOURCE and str(fieldname or "").strip() == "institution":
 		return _institution_options(company=parsed_values.get("company"), txt=txt)
 	if resource_key == "admissions" and str(fieldname or "").strip() == admission_resource.PROGRAMS_FIELD:
